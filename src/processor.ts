@@ -338,6 +338,8 @@ export class Processor {
                       }
 
                       let firstWasPrint = false
+                      // Патч: LLM иногда начинает ответ не с '{' (нарушает JSON-контракт)
+                      let jsonParserFailed = false
 
                       const beforeTime = new Date()
                       const llmCompletionsFullSpan = startInactiveSpan({
@@ -372,7 +374,14 @@ export class Processor {
                           continue
                         }
                         responseContent += part
-                        jsonParser.write(part)
+                        if (!jsonParserFailed) {
+                          try {
+                            jsonParser.write(part)
+                          } catch (error) {
+                            jsonParserFailed = true
+                            this.logger.warn('Stream JSON parser failed, will use tolerant fallback: ', error)
+                          }
+                        }
                       }
                       logger.info(`Full query time: ${Date.now() - beforeTime.getTime()}ms`)
                       llmCompletionsFullSpan.end()
@@ -386,7 +395,7 @@ export class Processor {
 
                       this.logger.info(`Received answer from LLM: '${responseContent}'`)
 
-                      structuredResponse = parseLLMResponse(JSON.parse(responseContent))
+                      structuredResponse = parseTolerantLLMResponse(responseContent)
                     }
 
                     await Promise.all(noResponsePromises).catch(error => this.logger.warn(`Failed to call no-response functions: ${error}`))
@@ -717,6 +726,31 @@ function parseLLMResponse (rawResponse: unknown): StructuredResponse {
     functionCalls: response.function_calls?.map(call => parseFunctionCall(call))?.filter(item => item !== null) ?? [],
     requireMoreInput: response.continue_dialog ?? false,
     text: response.text ?? ''
+  }
+}
+
+// Патч: LLM иногда нарушает формат (начинает ответ текстом, оборачивает JSON
+// в markdown-забор). Пробуем достать объект из ответа, иначе весь ответ —
+// обычный текст (без функций, без продолжения диалога, без кеша).
+function parseTolerantLLMResponse (responseContent: string): StructuredResponse {
+  try {
+    return parseLLMResponse(JSON.parse(responseContent))
+  } catch {
+    const start = responseContent.indexOf('{')
+    const end = responseContent.lastIndexOf('}')
+    if (start !== -1 && end > start) {
+      try {
+        return parseLLMResponse(JSON.parse(responseContent.slice(start, end + 1)))
+      } catch {
+        // не JSON даже внутри — ниже отдаём как текст
+      }
+    }
+    return {
+      canCache: false,
+      functionCalls: [],
+      requireMoreInput: false,
+      text: responseContent.trim()
+    }
   }
 }
 
