@@ -13,6 +13,7 @@ import { Differ, isDiffEmpty, mergeDiffs } from './differ'
 import { DirectiveFunctionServer, DirectiveResult } from './llm/function/directive'
 import { FunctionCall, FunctionInfo, Functions, FunctionServer } from './llm/function/types'
 import { PromptGenerator } from './llm/prompt-generator/types'
+import { ResponseFormatParameter } from './llm/response-format'
 import { State, StateServer } from './llm/state/types'
 import {
   LLMMessage
@@ -38,6 +39,7 @@ interface ProcessorParameters {
   openAI: OpenAI;
   promptGenerator: PromptGenerator;
   reasoningEffort?: string;
+  responseFormat?: ResponseFormatParameter;
   sessionStorage: SessionStorage<LLMMessage[]>;
   stateFunctionsMessagesType: 'system' | 'tool';
   stateServers: StateServer[];
@@ -56,6 +58,7 @@ interface StructuredResponse {
   text: string
 }
 
+// Keep in sync with llmResponseJsonSchema (src/llm/response-format.ts).
 const llmResponseType = z.object({
   can_cache: z.boolean().optional(),
   continue_dialog: z.boolean().optional(),
@@ -358,6 +361,7 @@ export class Processor {
                         messages: messages as any,
                         model: this.parameters.model,
                         reasoning_effort: this.parameters.reasoningEffort as ReasoningEffort,
+                        ...(this.parameters.responseFormat ? { response_format: this.parameters.responseFormat } : {}),
                         stream: true
                       })
 
@@ -439,6 +443,9 @@ export class Processor {
                 }
               } catch (error) {
                 this.logger.error(error)
+                if (this.parameters.responseFormat) {
+                  this.logger.warn('OPENAI_RESPONSE_FORMAT was set — if this error repeats, the model/backend may not support the requested response format')
+                }
                 await send({
                   data: {
                     directives: [],

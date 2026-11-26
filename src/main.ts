@@ -9,6 +9,7 @@ import { RemoteMCPServer } from './llm/function/mcp-remote'
 import { RemoteFunctionServer } from './llm/function/remote'
 import { FunctionServer } from './llm/function/types'
 import { HandlebarsPromptGenerator } from './llm/prompt-generator/handlebars'
+import { buildResponseFormat } from './llm/response-format'
 import { RemoteStateServer } from './llm/state/remote'
 import { SystemStateServer } from './llm/state/system'
 import { StateServer } from './llm/state/types'
@@ -90,6 +91,7 @@ const processor = new Processor({
   openAI,
   promptGenerator,
   reasoningEffort: environment.OPENAI_REASONING_EFFORT,
+  responseFormat: buildResponseFormat(environment.OPENAI_RESPONSE_FORMAT),
   sessionStorage,
   stateFunctionsMessagesType: environment.STATE_FUNCTIONS_MESSAGES_TYPE,
   stateServers
