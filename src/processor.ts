@@ -315,6 +315,13 @@ export class Processor {
                         Promise<[string, string]>]>[] = []
 
                       const jsonParser = new JSONParser()
+                      // Сигнатуры function_calls, уже исполненных стриминговым парсером
+                      // (нужны, чтобы после tolerant-фолбэка не исполнить их повторно;
+                      // не индексы — parseLLMResponse отфильтровывает невалидные элементы
+                      // и сдвигает индексы относительно стрима).
+                      const executedCallSignatures = new Set<string>()
+                      const callSignature = (call: FunctionCall): string =>
+                        JSON.stringify([call.name, call.arguments, call.schedule])
                       jsonParser.onValue = async (value) => {
                         if (value.stack.length === 2 && value.stack[0]?.key === undefined &&
                         value.stack[1]?.key === 'function_calls' && typeof value.key === 'number') {
@@ -324,6 +331,7 @@ export class Processor {
                             if (!parsed) {
                               throw new Error('empty')
                             }
+                            executedCallSignatures.add(callSignature(parsed))
                             const [newDirectiveResults, functionsPromises, functionsWithResponsePromises] =
                             await this.callFunctions(sessionId, request.metadata.internal, functions,
                               [parsed], singleOperationSpan)
@@ -396,6 +404,21 @@ export class Processor {
                       this.logger.info(`Received answer from LLM: '${responseContent}'`)
 
                       structuredResponse = parseTolerantLLMResponse(responseContent)
+
+                      // Патч: если стриминговый парсер не дошёл до части function_calls
+                      // (LLM нарушил JSON-контракт), исполняем их из восстановленного ответа —
+                      // иначе директивы теряются молча (текст говорим, действие не делаем).
+                      const pendingCalls = structuredResponse.functionCalls
+                        .filter(call => !executedCallSignatures.has(callSignature(call)))
+                      if (pendingCalls.length > 0) {
+                        this.logger.info(`Executing ${pendingCalls.length} function call(s) recovered by tolerant parse`)
+                        const [newDirectiveResults, functionsPromises, functionsWithResponsePromises] =
+                        await this.callFunctions(sessionId, request.metadata.internal, functions,
+                          pendingCalls, singleOperationSpan)
+                        directiveResults.push(...newDirectiveResults)
+                        hasResponsePromises.push(...functionsWithResponsePromises)
+                        noResponsePromises.push(...functionsPromises)
+                      }
                     }
 
                     await Promise.all(noResponsePromises).catch(error => this.logger.warn(`Failed to call no-response functions: ${error}`))
