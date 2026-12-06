@@ -21,6 +21,7 @@ const environmentType = z.object({
 
   OPENAI_MODEL: z.string().default('qwen2.5-coder-7b-instruct'),
   OPENAI_REASONING_EFFORT: z.string().optional(),
+  OPENAI_RESPONSE_FORMAT: z.enum(['none', 'json_object', 'json_schema']).default('none'),
   PORT: z.string().default('8080').transform(value => Number.parseInt(value)),
   PROCESSOR_FUNCTION_SERVER_URLS: z.string().default('').transform(urls => urls.split(',').filter(Boolean)),
   PROCESSOR_MCP_SERVER_URLS: z.string().default('').transform(urls => urls.split(',').filter(Boolean)),
