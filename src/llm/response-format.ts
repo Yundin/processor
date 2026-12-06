@@ -1,7 +1,12 @@
 import type { ResponseFormatJSONObject, ResponseFormatJSONSchema } from 'openai/resources/shared'
 
 // Keep in sync with `llmResponseType` (src/processor.ts) and the response
-// contract in the default prompt.handlebars.
+// contract in the deployed prompt.handlebars (capsule-stack glue repo,
+// prompts/marusya). `schedule` here is INTENTIONALLY omitted: the Маруся
+// prompt bans it (every call executes immediately), and advertising it in
+// the JSON schema made the model emit garbage schedules instead of args
+// (broken alarms 06–07.12.2026). zod `functionCallType` still tolerates it
+// for upstream prompt compatibility.
 export const llmResponseJsonSchema: { [key: string]: unknown } = {
   additionalProperties: false,
   properties: {
@@ -23,10 +28,6 @@ export const llmResponseJsonSchema: { [key: string]: unknown } = {
           },
           name: {
             description: 'Function name exactly as listed in the available functions',
-            type: 'string'
-          },
-          schedule: {
-            description: "Call after this delay, e.g. '1h 20m'; omit for immediate calls and functions with response",
             type: 'string'
           }
         },
