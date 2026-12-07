@@ -7,6 +7,9 @@ import type { ResponseFormatJSONObject, ResponseFormatJSONSchema } from 'openai/
 // the JSON schema made the model emit garbage schedules instead of args
 // (broken alarms 06–07.12.2026). zod `functionCallType` still tolerates it
 // for upstream prompt compatibility.
+// `args` is REQUIRED: with args optional deepseek-v4.1-flash omitted them
+// entirely ({"name":"timerSet"} → directive dropped by marusya, fake
+// «Таймер запущен», 07.12.2026). Prompt mandates {} for no-arg functions.
 export const llmResponseJsonSchema: { [key: string]: unknown } = {
   additionalProperties: false,
   properties: {
@@ -23,7 +26,7 @@ export const llmResponseJsonSchema: { [key: string]: unknown } = {
       items: {
         properties: {
           args: {
-            description: "Arguments object matching the function's JSON schema; omit entirely when the function schema is null",
+            description: "Arguments object matching the function's JSON schema; pass {} when the function takes no parameters",
             type: 'object'
           },
           name: {
@@ -31,7 +34,7 @@ export const llmResponseJsonSchema: { [key: string]: unknown } = {
             type: 'string'
           }
         },
-        required: ['name'],
+        required: ['args', 'name'],
         type: 'object'
       },
       type: 'array'
