@@ -465,7 +465,13 @@ export class Processor {
 
                     messages.push({
                       content: toolCallResult,
-                      role: 'tool'
+                      // Результат функций (hasResponse) идёт с ролью из конфига (как и
+                      // каталог/стейт выше). OpenRouter отвергает role:'tool' без
+                      // tool_call_id (assistant отвечает текстом, не нативным tool
+                      // calling) — при STATE_FUNCTIONS_MESSAGES_TYPE=system результат
+                      // идёт как system-сообщение. Патч спеки home-functions §D2,
+                      // довыполнен web-functions (приёмка 08.12.2026).
+                      role: this.parameters.stateFunctionsMessagesType
                     })
 
                     return true
