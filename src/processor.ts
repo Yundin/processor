@@ -451,9 +451,17 @@ export class Processor {
                     })
 
                     if (hasResponsePromises.length === 0) {
-                      if (!structuredResponse.requireMoreInput) {
-                        webSocket.close()
-                      }
+                      // Патч specs/always-listen (D12, 11.12.2026): не рвём
+                      // WS после continue_dialog:false. Раньше сессия (и
+                      // контекст LLM в ней) умирала через ~2-11мс после
+                      // ответа, и флаг always-listen marusya-server не мог
+                      // продолжить диалог с контекстом: follow-up 0chunk с
+                      // тем же dialogId переиспользовал мёртвую сессию.
+                      // Жизненный цикл сессии теперь полностью на клиенте:
+                      // marusya-server закрывает её вместе с диалогом
+                      // (finished && !shouldListen, тишина, «стоп»). Без
+                      // нашего marusya-server не использовать: апстримный
+                      // не закрывает сессии детерминированно на этот случай.
                       return false
                     }
 
