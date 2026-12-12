@@ -5,6 +5,7 @@ import { OpenAI } from 'openai'
 import { Server as WSServer } from 'ws'
 
 import { getEnvironment } from './environment'
+import { DialogLog } from './dialog-log'
 import { RemoteMCPServer } from './llm/function/mcp-remote'
 import { RemoteFunctionServer } from './llm/function/remote'
 import { FunctionServer } from './llm/function/types'
@@ -84,6 +85,7 @@ const nlpService = new NlpServiceClient(environment.NLP_SERVICE_URL, environment
 
 const processor = new Processor({
   cacheSize: environment.CACHE_SIZE,
+  dialogLog: new DialogLog(environment.DIALOG_LOG_PATH),
   errorResponseText: environment.ERROR_RESPONSE_TEXT,
   functionServers,
   model: environment.OPENAI_MODEL,
