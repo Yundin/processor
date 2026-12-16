@@ -25,7 +25,7 @@ export class RemoteMCPServer implements FunctionServer {
       op: 'call-mcp-function',
       parentSpan
     }, async span => {
-      this.logger.info(`Calling ${functionName}`)
+      this.logger.debug(`Calling ${functionName}`)
       const response = await this.mcp.callTool({
         arguments: arguments_ as unknown as { [k: string]: unknown },
         name: functionName.slice(this.name.length + 1)

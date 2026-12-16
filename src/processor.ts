@@ -10,6 +10,7 @@ import { WebSocket } from 'ws'
 import z from 'zod'
 
 import { Differ, isDiffEmpty, mergeDiffs } from './differ'
+import { DialogLog } from './dialog-log'
 import { DirectiveFunctionServer, DirectiveResult } from './llm/function/directive'
 import { FunctionCall, FunctionInfo, Functions, FunctionServer } from './llm/function/types'
 import { PromptGenerator } from './llm/prompt-generator/types'
@@ -31,6 +32,7 @@ type ExtendedFunctions = Record<string, ExtendedFunctionInfo>
 
 interface ProcessorParameters {
   cacheSize: number;
+  dialogLog: DialogLog;
   errorResponseText: string;
   functionServers: FunctionServer[];
   model: string;
@@ -56,6 +58,7 @@ interface StructuredResponse {
   text: string
 }
 
+// Keep in sync with llmResponseJsonSchema (src/llm/response-format.ts).
 const llmResponseType = z.object({
   can_cache: z.boolean().optional(),
   continue_dialog: z.boolean().optional(),
@@ -108,6 +111,8 @@ export class Processor {
     const messages: LLMMessage[] = []
     const sessionId = randomUUID()
     let isFirstRequest = true
+    // specs/dialog-log: номер LLM-поворота внутри текущей фразы
+    let phraseTurn = 0
 
     const independentFunctions = new Differ<ExtendedFunctionInfo>(() => '')
     const dependentFunctions = new Differ<ExtendedFunctionInfo>(() => '')
@@ -126,10 +131,11 @@ export class Processor {
     }
 
     webSocket.addEventListener('error', error => {
-      this.logger.info(`WebSocket session error: ${error.error}`)
+      this.logger.warn(`WebSocket session error: ${error.error}`)
     })
     webSocket.addEventListener('close', error => {
-      this.logger.info(`WebSocket session error: ${error.code}`)
+      // 1005/1006 — штатные закрытия (клиент ушёл без кода / сеть) — шумим только в debug
+      this.logger.debug(`WebSocket session closed: ${error.code}`)
       span.end()
     })
     webSocket.addEventListener('message', async message => {
@@ -139,7 +145,7 @@ export class Processor {
 
         switch (decodedData.type) {
           case 'prepare': {
-            this.logger.info(`Session ${sessionId} prepare`)
+            this.logger.debug(`Session ${sessionId} prepare`)
             await startSpan({
               name: 'Processor preparing',
               op: 'prepare',
@@ -174,10 +180,22 @@ export class Processor {
           case 'process': {
             const request = decodedData.data
 
-            this.logger.info(`Session ${sessionId} process: ${JSON.stringify({
+            this.logger.debug(`Session ${sessionId} process: ${JSON.stringify({
               ...request,
               metadata: '...'
             })}`)
+
+            // specs/dialog-log: фиксируем финальную распознанную фразу.
+            phraseTurn = 0
+            const dialogDevice = typeof request.metadata.internal?.deviceId === 'string'
+              ? request.metadata.internal.deviceId
+              : undefined
+            this.parameters.dialogLog.write({
+              type: 'request',
+              session: sessionId,
+              device: dialogDevice,
+              text: request.text
+            })
             await startSpan({
               name: 'Processor processing request',
               op: 'process',
@@ -285,7 +303,7 @@ export class Processor {
                     op: 'single-agent-operation',
                     parentSpan: processSpan
                   }, async singleOperationSpan => {
-                    this.logger.info(`Processing ${messages.length} messages`)
+                    this.logger.debug(`Processing ${messages.length} messages`)
 
                     const directiveResults: DirectiveResult[] = []
                     const hasResponsePromises: Promise<[string, string]>[] = []
@@ -293,12 +311,14 @@ export class Processor {
 
                     let responseContent: string = ''
                     let structuredResponse: StructuredResponse
+                    let responseSource: 'llm' | 'cache' = 'llm'
 
                     const cachedResponse = this.cache.get(text)
 
                     if (isFirstRequest && cachedResponse) {
                       responseContent = cachedResponse
-                      this.logger.info(`Received answer from cache: ${responseContent}`)
+                      responseSource = 'cache'
+                      this.logger.debug(`Received answer from cache: ${responseContent}`)
 
                       structuredResponse = parseLLMResponse(JSON.parse(responseContent))
 
@@ -310,20 +330,28 @@ export class Processor {
                       hasResponsePromises.push(...functionsWithResponsePromises)
                       noResponsePromises.push(...functionsPromises)
                     } else {
-                      this.logger.info('Querying LLM')
+                      this.logger.debug('Querying LLM')
                       const callFunctionsPromises: Promise<[DirectiveResult[], Promise<void>,
                         Promise<[string, string]>]>[] = []
 
                       const jsonParser = new JSONParser()
+                      // Сигнатуры function_calls, уже исполненных стриминговым парсером
+                      // (нужны, чтобы после tolerant-фолбэка не исполнить их повторно;
+                      // не индексы — parseLLMResponse отфильтровывает невалидные элементы
+                      // и сдвигает индексы относительно стрима).
+                      const executedCallSignatures = new Set<string>()
+                      const callSignature = (call: FunctionCall): string =>
+                        JSON.stringify([call.name, call.arguments, call.schedule])
                       jsonParser.onValue = async (value) => {
                         if (value.stack.length === 2 && value.stack[0]?.key === undefined &&
                         value.stack[1]?.key === 'function_calls' && typeof value.key === 'number') {
-                          this.logger.info(`Found function call: ${JSON.stringify(value.value)}`)
+                          this.logger.debug(`Found function call: ${JSON.stringify(value.value)}`)
                           try {
                             const parsed = parseFunctionCall(value.value)
                             if (!parsed) {
                               throw new Error('empty')
                             }
+                            executedCallSignatures.add(callSignature(parsed))
                             const [newDirectiveResults, functionsPromises, functionsWithResponsePromises] =
                             await this.callFunctions(sessionId, request.metadata.internal, functions,
                               [parsed], singleOperationSpan)
@@ -338,6 +366,8 @@ export class Processor {
                       }
 
                       let firstWasPrint = false
+                      // Патч: LLM иногда начинает ответ не с '{' (нарушает JSON-контракт)
+                      let jsonParserFailed = false
 
                       const beforeTime = new Date()
                       const llmCompletionsFullSpan = startInactiveSpan({
@@ -363,7 +393,7 @@ export class Processor {
 
                       for await (const chunk of response) {
                         if (!firstWasPrint) {
-                          logger.info(`TTFT: ${Date.now() - beforeTime.getTime()}ms`)
+                          logger.debug(`TTFT: ${Date.now() - beforeTime.getTime()}ms`)
                           llmTTFTSpan.end()
                           firstWasPrint = true
                         }
@@ -372,9 +402,16 @@ export class Processor {
                           continue
                         }
                         responseContent += part
-                        jsonParser.write(part)
+                        if (!jsonParserFailed) {
+                          try {
+                            jsonParser.write(part)
+                          } catch (error) {
+                            jsonParserFailed = true
+                            this.logger.warn('Stream JSON parser failed, will use tolerant fallback: ', error)
+                          }
+                        }
                       }
-                      logger.info(`Full query time: ${Date.now() - beforeTime.getTime()}ms`)
+                      logger.debug(`Full query time: ${Date.now() - beforeTime.getTime()}ms`)
                       llmCompletionsFullSpan.end()
 
                       const result = await Promise.all(callFunctionsPromises)
@@ -384,9 +421,24 @@ export class Processor {
                         part[1].catch(error => this.logger.error('Failed to call functions: ', error))
                       }
 
-                      this.logger.info(`Received answer from LLM: '${responseContent}'`)
+                      this.logger.debug(`Received answer from LLM: '${responseContent}'`)
 
-                      structuredResponse = parseLLMResponse(JSON.parse(responseContent))
+                      structuredResponse = parseTolerantLLMResponse(responseContent)
+
+                      // Патч: если стриминговый парсер не дошёл до части function_calls
+                      // (LLM нарушил JSON-контракт), исполняем их из восстановленного ответа —
+                      // иначе директивы теряются молча (текст говорим, действие не делаем).
+                      const pendingCalls = structuredResponse.functionCalls
+                        .filter(call => !executedCallSignatures.has(callSignature(call)))
+                      if (pendingCalls.length > 0) {
+                        this.logger.debug(`Executing ${pendingCalls.length} function call(s) recovered by tolerant parse`)
+                        const [newDirectiveResults, functionsPromises, functionsWithResponsePromises] =
+                        await this.callFunctions(sessionId, request.metadata.internal, functions,
+                          pendingCalls, singleOperationSpan)
+                        directiveResults.push(...newDirectiveResults)
+                        hasResponsePromises.push(...functionsWithResponsePromises)
+                        noResponsePromises.push(...functionsPromises)
+                      }
                     }
 
                     await Promise.all(noResponsePromises).catch(error => this.logger.warn(`Failed to call no-response functions: ${error}`))
@@ -399,10 +451,29 @@ export class Processor {
                     if (!structuredResponse.requireMoreInput && structuredResponse.canCache &&
                     isFirstRequest && hasResponsePromises.length === 0) {
                       this.cache.set(text, responseContent)
-                      this.logger.info(`Saved answer to cache: '${text}' -> ${responseContent}`)
+                      this.logger.debug(`Saved answer to cache: '${text}' -> ${responseContent}`)
                     }
 
                     isFirstRequest = false
+
+                    // specs/dialog-log: объект ответа LLM (флаги + вызовы функций)
+                    phraseTurn += 1
+                    this.parameters.dialogLog.write({
+                      type: 'response',
+                      session: sessionId,
+                      device: dialogDevice,
+                      turn: phraseTurn,
+                      source: responseSource,
+                      text: structuredResponse.text,
+                      can_cache: structuredResponse.canCache,
+                      require_more_input: structuredResponse.requireMoreInput,
+                      function_calls: structuredResponse.functionCalls.map(call => ({
+                        name: call.name,
+                        args: call.arguments,
+                        ...(call.schedule === undefined ? {} : { schedule: call.schedule })
+                      })),
+                      raw: parseRawResponseForLog(responseContent)
+                    })
 
                     await send({
                       data: {
@@ -517,7 +588,7 @@ export class Processor {
             if (call.schedule) {
               (async () => {
                 try {
-                  this.logger.info(`Calling ${call.name} with ${JSON.stringify(arguments_.data)} after ${call.schedule} milliseconds`)
+                  this.logger.debug(`Calling ${call.name} with ${JSON.stringify(arguments_.data)} after ${call.schedule} milliseconds`)
                   await new Promise(resolve => setTimeout(resolve, call.schedule))
                   await function_.server.callFunction(sessionId, metadata, call.name, arguments_.data ?? {}, parentSpan)
                 } catch (error) {
@@ -710,6 +781,16 @@ function parseFunctionCall (rawCall: unknown): FunctionCall | null {
   }
 }
 
+// specs/dialog-log: raw-ответ LLM кладём в лог разобранным JSON-ом;
+// если модель нарушила JSON-контракт — оставляем как строку.
+function parseRawResponseForLog (content: string): unknown {
+  try {
+    return JSON.parse(content)
+  } catch {
+    return content
+  }
+}
+
 function parseLLMResponse (rawResponse: unknown): StructuredResponse {
   const response = llmResponseType.parse(rawResponse)
   return {
@@ -717,6 +798,31 @@ function parseLLMResponse (rawResponse: unknown): StructuredResponse {
     functionCalls: response.function_calls?.map(call => parseFunctionCall(call))?.filter(item => item !== null) ?? [],
     requireMoreInput: response.continue_dialog ?? false,
     text: response.text ?? ''
+  }
+}
+
+// Патч: LLM иногда нарушает формат (начинает ответ текстом, оборачивает JSON
+// в markdown-забор). Пробуем достать объект из ответа, иначе весь ответ —
+// обычный текст (без функций, без продолжения диалога, без кеша).
+function parseTolerantLLMResponse (responseContent: string): StructuredResponse {
+  try {
+    return parseLLMResponse(JSON.parse(responseContent))
+  } catch {
+    const start = responseContent.indexOf('{')
+    const end = responseContent.lastIndexOf('}')
+    if (start !== -1 && end > start) {
+      try {
+        return parseLLMResponse(JSON.parse(responseContent.slice(start, end + 1)))
+      } catch {
+        // не JSON даже внутри — ниже отдаём как текст
+      }
+    }
+    return {
+      canCache: false,
+      functionCalls: [],
+      requireMoreInput: false,
+      text: responseContent.trim()
+    }
   }
 }
 

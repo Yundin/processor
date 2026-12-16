@@ -10,6 +10,8 @@ config()
 const environmentType = z.object({
   CACHE_SIZE: z.string().default('1000').transform(value => Number.parseInt(value)),
 
+  DIALOG_LOG_PATH: z.string().default(''),
+
   ERROR_RESPONSE_TEXT: z.string().default('Произошла ошибка при обработке, попробуйте позже'),
 
   FUNCTIONS_PROMPT_TEMPLATE_PATH: z.string().default('prompt-functions.handlebars'),
