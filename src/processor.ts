@@ -13,6 +13,7 @@ import { Differ, isDiffEmpty, mergeDiffs } from './differ'
 import { DirectiveFunctionServer, DirectiveResult } from './llm/function/directive'
 import { FunctionCall, FunctionInfo, Functions, FunctionServer } from './llm/function/types'
 import { PromptGenerator } from './llm/prompt-generator/types'
+import { ResponseFormatParameter } from './llm/response-format'
 import { State, StateServer } from './llm/state/types'
 import {
   LLMMessage
@@ -38,6 +39,7 @@ interface ProcessorParameters {
   openAI: OpenAI;
   promptGenerator: PromptGenerator;
   reasoningEffort?: string;
+  responseFormat?: ResponseFormatParameter;
   sessionStorage: SessionStorage<LLMMessage[]>;
   stateFunctionsMessagesType: 'system' | 'tool';
   stateServers: StateServer[];
@@ -315,6 +317,9 @@ export class Processor {
                         Promise<[string, string]>]>[] = []
 
                       const jsonParser = new JSONParser()
+                      const executedCallSignatures = new Set<string>()
+                      const callSignature = (call: FunctionCall): string =>
+                        JSON.stringify([call.name, call.arguments, call.schedule])
                       jsonParser.onValue = async (value) => {
                         if (value.stack.length === 2 && value.stack[0]?.key === undefined &&
                         value.stack[1]?.key === 'function_calls' && typeof value.key === 'number') {
@@ -324,6 +329,7 @@ export class Processor {
                             if (!parsed) {
                               throw new Error('empty')
                             }
+                            executedCallSignatures.add(callSignature(parsed))
                             const [newDirectiveResults, functionsPromises, functionsWithResponsePromises] =
                             await this.callFunctions(sessionId, request.metadata.internal, functions,
                               [parsed], singleOperationSpan)
@@ -338,6 +344,7 @@ export class Processor {
                       }
 
                       let firstWasPrint = false
+                      let jsonParserFailed = false
 
                       const beforeTime = new Date()
                       const llmCompletionsFullSpan = startInactiveSpan({
@@ -358,6 +365,7 @@ export class Processor {
                         messages: messages as any,
                         model: this.parameters.model,
                         reasoning_effort: this.parameters.reasoningEffort as ReasoningEffort,
+                        ...(this.parameters.responseFormat ? { response_format: this.parameters.responseFormat } : {}),
                         stream: true
                       })
 
@@ -372,7 +380,14 @@ export class Processor {
                           continue
                         }
                         responseContent += part
-                        jsonParser.write(part)
+                        if (!jsonParserFailed) {
+                          try {
+                            jsonParser.write(part)
+                          } catch (error) {
+                            jsonParserFailed = true
+                            this.logger.warn('Stream JSON parser failed, will use tolerant fallback: ', error)
+                          }
+                        }
                       }
                       logger.info(`Full query time: ${Date.now() - beforeTime.getTime()}ms`)
                       llmCompletionsFullSpan.end()
@@ -386,7 +401,19 @@ export class Processor {
 
                       this.logger.info(`Received answer from LLM: '${responseContent}'`)
 
-                      structuredResponse = parseLLMResponse(JSON.parse(responseContent))
+                      structuredResponse = parseTolerantLLMResponse(responseContent, this.parameters.errorResponseText)
+
+                      const pendingCalls = structuredResponse.functionCalls
+                        .filter(call => !executedCallSignatures.has(callSignature(call)))
+                      if (pendingCalls.length > 0) {
+                        this.logger.debug(`Executing ${pendingCalls.length} function call(s) recovered by tolerant parse`)
+                        const [newDirectiveResults, functionsPromises, functionsWithResponsePromises] =
+                        await this.callFunctions(sessionId, request.metadata.internal, functions,
+                          pendingCalls, singleOperationSpan)
+                        directiveResults.push(...newDirectiveResults)
+                        hasResponsePromises.push(...functionsWithResponsePromises)
+                        noResponsePromises.push(...functionsPromises)
+                      }
                     }
 
                     await Promise.all(noResponsePromises).catch(error => this.logger.warn(`Failed to call no-response functions: ${error}`))
@@ -397,7 +424,7 @@ export class Processor {
                     })
 
                     if (!structuredResponse.requireMoreInput && structuredResponse.canCache &&
-                    isFirstRequest && hasResponsePromises.length === 0) {
+                    isFirstRequest && hasResponsePromises.length === 0 && isStrictJson(responseContent)) {
                       this.cache.set(text, responseContent)
                       this.logger.info(`Saved answer to cache: '${text}' -> ${responseContent}`)
                     }
@@ -429,7 +456,7 @@ export class Processor {
 
                     messages.push({
                       content: toolCallResult,
-                      role: 'tool'
+                      role: this.parameters.stateFunctionsMessagesType
                     })
 
                     return true
@@ -439,6 +466,9 @@ export class Processor {
                 }
               } catch (error) {
                 this.logger.error(error)
+                if (this.parameters.responseFormat) {
+                  this.logger.warn('OPENAI_RESPONSE_FORMAT was set — if this error repeats, the model/backend may not support the requested response format')
+                }
                 await send({
                   data: {
                     directives: [],
@@ -707,6 +737,36 @@ function parseFunctionCall (rawCall: unknown): FunctionCall | null {
           schedule: parseSchedule(call.schedule)
         }
       : {})
+  }
+}
+
+export function parseTolerantLLMResponse (responseContent: string, fallbackText?: string): StructuredResponse {
+  try {
+    return parseLLMResponse(JSON.parse(responseContent))
+  } catch {
+    const start = responseContent.indexOf('{')
+    const end = responseContent.lastIndexOf('}')
+    if (start !== -1 && end > start) {
+      try {
+        return parseLLMResponse(JSON.parse(responseContent.slice(start, end + 1)))
+      } catch {
+      }
+    }
+    return {
+      canCache: false,
+      functionCalls: [],
+      requireMoreInput: false,
+      text: fallbackText ?? responseContent.trim()
+    }
+  }
+}
+
+export function isStrictJson (content: string): boolean {
+  try {
+    JSON.parse(content)
+    return true
+  } catch {
+    return false
   }
 }
 

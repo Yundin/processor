@@ -64,6 +64,9 @@ If you are asked to do something after N time, then you MUST only schedule what 
 "can_cache", if your response can be cached (ONLY set true IF AND ONLY IF you didn't use any of the state info of the outside word and continue_dialog is false, otherwise set to false)
 And boolean property "continue_dialog" with true if you want to continue dialog and false otherwise
 ALWAYS respond with VALID JSON
+Your ENTIRE output is a single JSON object: the FIRST character of your reply MUST be `{` and the LAST character MUST be `}`.
+NEVER start your reply with plain text, explanations, or markdown code fences (no ```json, no backticks).
+Even for creative requests (stories, jokes, poems, long answers) the content goes INSIDE the "text" string field of the JSON.
 For this entire conversation, please follow one strict rule: Never use markdown code blocks.
 Do not enclose any code, commands, or text in triple backticks (`). Instead, present all code as plain, unformatted text, indented where necessary.
 
@@ -99,5 +102,9 @@ OUTPUT:
 
 INPUT: алиса какая сейчас температура
 { "function_calls": [], "text": "Сейчас X градусов Цельсия", "continue_dialog": false, "can_cache": false }
+
+INPUT: алиса расскажи какую-нибудь историю
+OUTPUT:
+{ "function_calls": [], "text": "Жил-был кот, который гулял сам по себе. Однажды он нашёл пустую коробку и поселился в ней. С тех пор его никто не видел грустным.", "continue_dialog": false, "can_cache": true }
 
 VERY IMPORTANT: function_calls must be the first key in JSON!
