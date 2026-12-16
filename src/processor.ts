@@ -108,6 +108,7 @@ export class Processor {
     const messages: LLMMessage[] = []
     const sessionId = randomUUID()
     let isFirstRequest = true
+    let autoClose = true
 
     const independentFunctions = new Differ<ExtendedFunctionInfo>(() => '')
     const dependentFunctions = new Differ<ExtendedFunctionInfo>(() => '')
@@ -135,10 +136,13 @@ export class Processor {
     webSocket.addEventListener('message', async message => {
       await lock.acquire()
       try {
-        const decodedData = processorClientWebSocketMessage.parse(JSON.parse(message.data.toString()))
+        const rawMessage = JSON.parse(message.data.toString())
+        const decodedData = processorClientWebSocketMessage.parse(rawMessage)
+
 
         switch (decodedData.type) {
           case 'prepare': {
+            autoClose = rawMessage.data?.autoClose !== false
             this.logger.info(`Session ${sessionId} prepare`)
             await startSpan({
               name: 'Processor preparing',
@@ -415,7 +419,7 @@ export class Processor {
                     })
 
                     if (hasResponsePromises.length === 0) {
-                      if (!structuredResponse.requireMoreInput) {
+                      if (autoClose && !structuredResponse.requireMoreInput) {
                         webSocket.close()
                       }
                       return false
